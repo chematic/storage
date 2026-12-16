@@ -1,0 +1,1322 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+
+local lp = Players.LocalPlayer
+
+local Config = {
+    TpWalkSpeed = 300,
+    TpWalkStep = 5,
+    WalkSpeedForAnim = 16,
+    IdleShakeAmp = 0.1,
+    IdleShakeAirVelThreshold = 3,
+    BlinkOscillations = 8,
+    BlinkAmplitude = 8,
+    BlinkDuration = 0.4,
+    BlinkKey = Enum.KeyCode.V,
+    JumpPower = 200,
+    PropulsionSpeed = 200,
+    PropulsionUp = 60,
+    PropulsionMaxHold = 5,
+    EntranceDuration = 0.8,
+    EntranceAmplitude = 5,
+    EntranceInterval = 0.025,
+    BlinkFovPunch = 15,
+    PermeationSpeed = 16,
+    PermeationDepth = 20,
+    PermeationStep = 10,
+    PermeationSurfaceTime = 0.12,
+    PermeationRayLength = 100,
+    FEInvisibility = false,
+    GhostTransparency = 0.65,
+}
+
+local state = {
+    active = false,
+    selectedMode = "Speed",
+    currentMode = "Speed",
+    inEntrance = false,
+    blinkInProgress = false,
+    pendingMove = Vector3.zero,
+    lastShakeOffset = Vector3.zero,
+    callbacks = {},
+    connections = {},
+    speedSaved = nil,
+    spaceHeldSince = nil,
+    lastJumpPress = 0,
+    ghost = nil,
+    ghostRoot = nil,
+    ghostHumanoid = nil,
+    ghostTracks = {},
+    ghostVisuals = nil,
+    permeationCharacter = nil,
+    permeationRoot = nil,
+    permeationHumanoid = nil,
+    permeationSaved = nil,
+    savedCameraSubject = nil,
+    savedCameraType = nil,
+    lastGhostPosition = nil,
+    permeationDistance = 0,
+    surfaceUntil = 0,
+    isSubmerged = false,
+    submergeAttachment = nil,
+    submergeForce = nil,
+    permeationDescendantConnection = nil,
+    wasPermeationMoving = false,
+}
+
+local function getChar()
+    local char = lp.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    return char, hrp, hum
+end
+
+local function getMoveDirection()
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return Vector3.zero
+    end
+
+    local look = cam.CFrame.LookVector
+    local right = cam.CFrame.RightVector
+    local forward = Vector3.new(look.X, 0, look.Z)
+    local side = Vector3.new(right.X, 0, right.Z)
+
+    if forward.Magnitude > 0.001 then
+        forward = forward.Unit
+    end
+    if side.Magnitude > 0.001 then
+        side = side.Unit
+    end
+
+    local direction = Vector3.zero
+    if UIS:IsKeyDown(Enum.KeyCode.W) then
+        direction += forward
+    end
+    if UIS:IsKeyDown(Enum.KeyCode.S) then
+        direction -= forward
+    end
+    if UIS:IsKeyDown(Enum.KeyCode.D) then
+        direction += side
+    end
+    if UIS:IsKeyDown(Enum.KeyCode.A) then
+        direction -= side
+    end
+
+    if direction.Magnitude > 0.001 then
+        return direction.Unit
+    end
+
+    return Vector3.zero
+end
+
+local function getHumanoidMoveDirection(humanoid)
+    if humanoid then
+        local direction = humanoid.MoveDirection
+        direction = Vector3.new(direction.X, 0, direction.Z)
+        if direction.Magnitude > 0.001 then
+            return direction.Unit
+        end
+    end
+    return getMoveDirection()
+end
+
+local function fireStateChange()
+    for _, callback in ipairs(state.callbacks) do
+        pcall(callback, state.active, state.currentMode)
+    end
+end
+
+local function applySpeedSettings(char)
+    local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+    if not humanoid then
+        return
+    end
+
+    state.speedSaved = {
+        humanoid = humanoid,
+        walkSpeed = humanoid.WalkSpeed,
+        jumpPower = humanoid.JumpPower,
+        useJumpPower = humanoid.UseJumpPower,
+    }
+
+    humanoid.WalkSpeed = Config.WalkSpeedForAnim
+    humanoid.JumpPower = Config.JumpPower
+    humanoid.UseJumpPower = true
+end
+
+local function restoreSpeedSettings()
+    local saved = state.speedSaved
+    if not saved then
+        return
+    end
+
+    local humanoid = saved.humanoid
+    if humanoid and humanoid.Parent then
+        humanoid.WalkSpeed = saved.walkSpeed
+        humanoid.JumpPower = saved.jumpPower
+        humanoid.UseJumpPower = saved.useJumpPower
+    end
+
+    state.speedSaved = nil
+end
+
+local function tpWalkRender(dt)
+    if not state.active or state.currentMode ~= "Speed" or state.inEntrance or state.blinkInProgress then
+        return
+    end
+
+    local _, hrp, hum = getChar()
+    if not hrp or not hum or hum.Health <= 0 then
+        return
+    end
+
+    local direction = getMoveDirection()
+    if direction.Magnitude < 0.01 then
+        state.pendingMove = Vector3.zero
+        return
+    end
+
+    hum:Move(direction, false)
+
+    local position = hrp.Position
+    hrp.CFrame = CFrame.lookAt(position, position + direction)
+
+    local chunkSpeed = math.max(0, Config.TpWalkSpeed - hum.WalkSpeed)
+    state.pendingMove += direction * chunkSpeed * dt
+
+    while state.pendingMove.Magnitude >= Config.TpWalkStep do
+        local step = state.pendingMove.Unit * Config.TpWalkStep
+        hrp.CFrame += step
+        state.pendingMove -= step
+    end
+
+    local verticalVelocity = hrp.AssemblyLinearVelocity.Y
+    hrp.AssemblyLinearVelocity = Vector3.new(direction.X * hum.WalkSpeed, verticalVelocity, direction.Z * hum.WalkSpeed)
+end
+
+local function idleShakeRender()
+    if not state.active or state.currentMode ~= "Speed" or state.inEntrance or state.blinkInProgress then
+        if state.lastShakeOffset.Magnitude > 0 then
+            local _, hrp = getChar()
+            if hrp then
+                hrp.CFrame -= state.lastShakeOffset
+            end
+            state.lastShakeOffset = Vector3.zero
+        end
+        return
+    end
+
+    local _, hrp, hum = getChar()
+    if not hrp or not hum or hum.Health <= 0 then
+        return
+    end
+
+    if getMoveDirection().Magnitude > 0.01 then
+        if state.lastShakeOffset.Magnitude > 0 then
+            hrp.CFrame -= state.lastShakeOffset
+            state.lastShakeOffset = Vector3.zero
+        end
+        return
+    end
+
+    local velocity = hrp.AssemblyLinearVelocity
+    local horizontalVelocity = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+    local totalVelocity = velocity.Magnitude
+    local grounded = hum.FloorMaterial ~= Enum.Material.Air
+
+    local shouldShake
+    if grounded then
+        shouldShake = horizontalVelocity < 1
+    else
+        shouldShake = totalVelocity < Config.IdleShakeAirVelThreshold
+    end
+
+    if not shouldShake then
+        if state.lastShakeOffset.Magnitude > 0 then
+            hrp.CFrame -= state.lastShakeOffset
+            state.lastShakeOffset = Vector3.zero
+        end
+        return
+    end
+
+    local newOffset = Vector3.new(
+        (math.random() - 0.5) * 2,
+        (math.random() - 0.5) * 2,
+        (math.random() - 0.5) * 2
+    ) * Config.IdleShakeAmp
+
+    local previousVelocity = hrp.AssemblyLinearVelocity
+    local realCFrame = hrp.CFrame - state.lastShakeOffset
+    hrp.CFrame = realCFrame + newOffset
+    hrp.AssemblyLinearVelocity = previousVelocity
+    state.lastShakeOffset = newOffset
+end
+
+local function propulsionRender()
+    if not state.active or state.currentMode ~= "Speed" or state.inEntrance or state.blinkInProgress then
+        return
+    end
+    if not state.spaceHeldSince then
+        return
+    end
+    if os.clock() - state.spaceHeldSince > Config.PropulsionMaxHold then
+        return
+    end
+
+    local _, hrp, hum = getChar()
+    if not hrp or not hum or hum.Health <= 0 then
+        return
+    end
+
+    local humanoidState = hum:GetState()
+    local inAir = humanoidState == Enum.HumanoidStateType.Freefall
+        or humanoidState == Enum.HumanoidStateType.Jumping
+    if not inAir then
+        return
+    end
+
+    local direction = getMoveDirection()
+    if direction.Magnitude < 0.01 then
+        local cam = workspace.CurrentCamera
+        if cam then
+            local look = cam.CFrame.LookVector
+            direction = Vector3.new(look.X, 0, look.Z)
+            if direction.Magnitude > 0.001 then
+                direction = direction.Unit
+            end
+        end
+    end
+
+    hrp.AssemblyLinearVelocity = direction * Config.PropulsionSpeed + Vector3.new(0, Config.PropulsionUp, 0)
+end
+
+local function playEntranceEffect(rootPart)
+    if state.inEntrance then
+        return
+    end
+
+    rootPart = rootPart or select(2, getChar())
+    if not rootPart then
+        return
+    end
+
+    state.inEntrance = true
+    local baseCFrame = rootPart.CFrame
+    local startTime = os.clock()
+
+    while state.active and rootPart.Parent and os.clock() - startTime < Config.EntranceDuration do
+        local progress = (os.clock() - startTime) / Config.EntranceDuration
+        local amplitude = Config.EntranceAmplitude * (1 - progress)
+        if amplitude < Config.IdleShakeAmp then
+            amplitude = Config.IdleShakeAmp
+        end
+
+        local offset = Vector3.new(
+            (math.random() - 0.5) * 2 * amplitude,
+            0,
+            (math.random() - 0.5) * 2 * amplitude
+        )
+
+        rootPart.CFrame = baseCFrame + offset
+        task.wait(Config.EntranceInterval)
+    end
+
+    if rootPart.Parent then
+        rootPart.CFrame = baseCFrame
+    end
+    state.inEntrance = false
+end
+
+local function getActiveRoot()
+    if state.currentMode == "Permeation" and state.ghostRoot then
+        return state.ghostRoot
+    end
+    local _, hrp = getChar()
+    return hrp
+end
+
+local function setGhostVisible(visible)
+    local visuals = state.ghostVisuals
+    if not visuals then
+        return
+    end
+
+    local shouldShow = visible or Config.FEInvisibility
+
+    for _, entry in ipairs(visuals) do
+        local object = entry.object
+        if object and object.Parent then
+            if entry.kind == "BasePart" then
+                object.Transparency = shouldShow and (Config.FEInvisibility and Config.GhostTransparency or entry.transparency) or entry.transparency
+                object.LocalTransparencyModifier = shouldShow and entry.localTransparencyModifier or 1
+            else
+                object.Transparency = shouldShow and (Config.FEInvisibility and Config.GhostTransparency or entry.transparency) or 1
+            end
+        end
+    end
+end
+
+local function getSubmergeDepth()
+    local character = state.permeationCharacter
+    local extraDepth = 0
+
+    if character and character.Parent then
+        local ok, extents = pcall(function()
+            return character:GetExtentsSize()
+        end)
+        if ok and extents then
+            extraDepth = extents.Y + 4
+        end
+    end
+
+    return math.max(Config.PermeationDepth, extraDepth)
+end
+
+local function setRealCollisionState(submerged)
+    local saved = state.permeationSaved
+    if not saved then
+        return
+    end
+
+    for _, entry in ipairs(saved.visuals) do
+        local object = entry.object
+        if object and object.Parent and entry.kind == "BasePart" then
+            if submerged then
+                object.CanCollide = false
+                object.CanTouch = false
+                object.CanQuery = false
+            else
+                object.CanCollide = entry.canCollide
+                object.CanTouch = entry.canTouch
+                object.CanQuery = entry.canQuery
+            end
+        end
+    end
+end
+
+local function removeSubmergeForce()
+    if state.submergeForce then
+        state.submergeForce:Destroy()
+        state.submergeForce = nil
+    end
+    if state.submergeAttachment then
+        state.submergeAttachment:Destroy()
+        state.submergeAttachment = nil
+    end
+end
+
+local function createSubmergeForce(root)
+    removeSubmergeForce()
+
+    local attachment = Instance.new("Attachment")
+    attachment.Name = "PermeationHoldAttachment"
+    attachment.Parent = root
+
+    local force = Instance.new("VectorForce")
+    force.Name = "PermeationHoldForce"
+    force.Attachment0 = attachment
+    force.RelativeTo = Enum.ActuatorRelativeTo.World
+    force.ApplyAtCenterOfMass = true
+    force.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
+    force.Parent = root
+
+    state.submergeAttachment = attachment
+    state.submergeForce = force
+end
+
+local function moveRealCharacter(surfaceCFrame, submerged)
+    local root = state.permeationRoot
+    if not root or not root.Parent then
+        return
+    end
+
+    if state.isSubmerged == submerged then
+        if submerged then
+            local depth = getSubmergeDepth()
+            root.CFrame = surfaceCFrame - Vector3.new(0, depth, 0)
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+            setRealCollisionState(true)
+        end
+        setGhostVisible(not submerged)
+        return
+    end
+
+    if submerged then
+        local depth = getSubmergeDepth()
+        root.CFrame = surfaceCFrame - Vector3.new(0, depth, 0)
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        setRealCollisionState(true)
+        createSubmergeForce(root)
+        state.isSubmerged = true
+        setGhostVisible(false)
+    else
+        removeSubmergeForce()
+        root.CFrame = surfaceCFrame
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        setRealCollisionState(false)
+        state.isSubmerged = false
+        setGhostVisible(true)
+    end
+end
+
+local function getSurfaceCFrame(position, currentCFrame, humanoid, root, character, ghost)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { character, ghost }
+    params.IgnoreWater = true
+
+    local origin = Vector3.new(position.X, position.Y + 5, position.Z)
+    local result = workspace:Raycast(origin, Vector3.new(0, -Config.PermeationRayLength, 0), params)
+    local y = position.Y
+
+    if result then
+        y = result.Position.Y + humanoid.HipHeight + root.Size.Y * 0.5
+    end
+
+    local rotation = currentCFrame - currentCFrame.Position
+    return CFrame.new(position.X, y, position.Z) * rotation
+end
+
+local function syncGhostAnimations()
+    local realHumanoid = state.permeationHumanoid
+    local ghostHumanoid = state.ghostHumanoid
+    if not realHumanoid or not ghostHumanoid then
+        return
+    end
+
+    local sourceAnimator = realHumanoid:FindFirstChildOfClass("Animator")
+    local ghostAnimator = ghostHumanoid:FindFirstChildOfClass("Animator")
+    if not sourceAnimator or not ghostAnimator then
+        return
+    end
+
+    local activeTracks = {}
+
+    for _, sourceTrack in ipairs(sourceAnimator:GetPlayingAnimationTracks()) do
+        local animation = sourceTrack.Animation
+        local animationId = animation and animation.AnimationId
+
+        if animationId and animationId ~= "" then
+            activeTracks[animationId] = true
+            local targetTrack = state.ghostTracks[animationId]
+
+            if not targetTrack then
+                local ok, loadedTrack = pcall(function()
+                    return ghostAnimator:LoadAnimation(animation)
+                end)
+                if ok and loadedTrack then
+                    targetTrack = loadedTrack
+                    state.ghostTracks[animationId] = targetTrack
+                    targetTrack.Priority = sourceTrack.Priority
+                    targetTrack.Looped = sourceTrack.Looped
+                end
+            end
+
+            if targetTrack then
+                if not targetTrack.IsPlaying then
+                    targetTrack:Play(0.08, math.max(sourceTrack.WeightCurrent, 0.01), sourceTrack.Speed)
+                end
+                targetTrack.Priority = sourceTrack.Priority
+                targetTrack.Looped = sourceTrack.Looped
+                targetTrack:AdjustSpeed(sourceTrack.Speed)
+                targetTrack:AdjustWeight(sourceTrack.WeightCurrent, 0.08)
+
+                if math.abs(targetTrack.TimePosition - sourceTrack.TimePosition) > 0.18 then
+                    pcall(function()
+                        targetTrack.TimePosition = sourceTrack.TimePosition
+                    end)
+                end
+            end
+        end
+    end
+
+    for animationId, targetTrack in pairs(state.ghostTracks) do
+        if not activeTracks[animationId] then
+            pcall(function()
+                targetTrack:Stop(0.08)
+                targetTrack:Destroy()
+            end)
+            state.ghostTracks[animationId] = nil
+        end
+    end
+end
+
+local function applyRealVisualEntry(entry)
+    local object = entry.object
+    if not object or not object.Parent then
+        return
+    end
+
+    if entry.kind == "BasePart" then
+        object.LocalTransparencyModifier = 1
+    else
+        object.Transparency = 1
+    end
+end
+
+local function saveAndHideObject(saved, object)
+    local entry
+
+    if object:IsA("BasePart") then
+        entry = {
+            object = object,
+            kind = "BasePart",
+            localTransparencyModifier = object.LocalTransparencyModifier,
+            canCollide = object.CanCollide,
+            canTouch = object.CanTouch,
+            canQuery = object.CanQuery,
+        }
+    elseif object:IsA("Decal") or object:IsA("Texture") then
+        entry = {
+            object = object,
+            kind = "Texture",
+            transparency = object.Transparency,
+        }
+    end
+
+    if entry then
+        table.insert(saved.visuals, entry)
+        applyRealVisualEntry(entry)
+    end
+end
+
+local function saveAndHideRealCharacter(character, root, humanoid)
+    local saved = {
+        humanoid = humanoid,
+        root = root,
+        walkSpeed = humanoid.WalkSpeed,
+        jumpPower = humanoid.JumpPower,
+        useJumpPower = humanoid.UseJumpPower,
+        autoRotate = humanoid.AutoRotate,
+        displayDistanceType = humanoid.DisplayDistanceType,
+        nameDisplayDistance = humanoid.NameDisplayDistance,
+        healthDisplayDistance = humanoid.HealthDisplayDistance,
+        velocity = root.AssemblyLinearVelocity,
+        angularVelocity = root.AssemblyAngularVelocity,
+        visuals = {},
+    }
+
+    state.permeationSaved = saved
+
+    for _, object in ipairs(character:GetDescendants()) do
+        saveAndHideObject(saved, object)
+    end
+
+    if state.permeationDescendantConnection then
+        state.permeationDescendantConnection:Disconnect()
+    end
+
+    state.permeationDescendantConnection = character.DescendantAdded:Connect(function(object)
+        if state.active and state.currentMode == "Permeation" and state.permeationSaved == saved then
+            saveAndHideObject(saved, object)
+            if object:IsA("BasePart") and state.isSubmerged then
+                object.CanCollide = false
+                object.CanTouch = false
+                object.CanQuery = false
+            end
+        end
+    end)
+
+    humanoid.WalkSpeed = Config.PermeationSpeed
+    humanoid.AutoRotate = false
+    humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+    humanoid.NameDisplayDistance = 0
+    humanoid.HealthDisplayDistance = 0
+end
+
+local function restoreRealCharacter(restoreSurface)
+    local saved = state.permeationSaved
+    if not saved then
+        removeSubmergeForce()
+        state.isSubmerged = false
+        return
+    end
+
+    local root = saved.root
+    local humanoid = saved.humanoid
+
+    if state.permeationDescendantConnection then
+        state.permeationDescendantConnection:Disconnect()
+        state.permeationDescendantConnection = nil
+    end
+
+    removeSubmergeForce()
+
+    if restoreSurface and root and root.Parent and state.ghostRoot and state.ghostRoot.Parent then
+        root.CFrame = state.ghostRoot.CFrame
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    end
+
+    for _, entry in ipairs(saved.visuals) do
+        local object = entry.object
+        if object and object.Parent then
+            if entry.kind == "BasePart" then
+                object.LocalTransparencyModifier = entry.localTransparencyModifier
+                object.CanCollide = entry.canCollide
+                object.CanTouch = entry.canTouch
+                object.CanQuery = entry.canQuery
+            else
+                object.Transparency = entry.transparency
+            end
+        end
+    end
+
+    if humanoid and humanoid.Parent then
+        humanoid.WalkSpeed = saved.walkSpeed
+        humanoid.JumpPower = saved.jumpPower
+        humanoid.UseJumpPower = saved.useJumpPower
+        humanoid.AutoRotate = saved.autoRotate
+        humanoid.DisplayDistanceType = saved.displayDistanceType
+        humanoid.NameDisplayDistance = saved.nameDisplayDistance
+        humanoid.HealthDisplayDistance = saved.healthDisplayDistance
+    end
+
+    if root and root.Parent and not restoreSurface then
+        root.AssemblyLinearVelocity = saved.velocity
+        root.AssemblyAngularVelocity = saved.angularVelocity
+    end
+
+    state.permeationSaved = nil
+    state.isSubmerged = false
+end
+
+local function createGhost(character, sourceRoot)
+    local previousArchivable = character.Archivable
+    character.Archivable = true
+    local ghost = character:Clone()
+    character.Archivable = previousArchivable
+
+    if not ghost then
+        return nil
+    end
+
+    ghost.Name = lp.Name .. "_PermeationGhost"
+
+    local ghostVisuals = {}
+    for _, object in ipairs(ghost:GetDescendants()) do
+        if object:IsA("Script") or object:IsA("LocalScript")
+            or object:IsA("Highlight")
+            or object:IsA("Trail")
+            or object:IsA("Beam")
+            or object:IsA("ParticleEmitter")
+            or object:IsA("Fire")
+            or object:IsA("Smoke")
+            or object:IsA("Sparkles") then
+            object:Destroy()
+        elseif object:IsA("BasePart") then
+            table.insert(ghostVisuals, {
+                object = object,
+                kind = "BasePart",
+                localTransparencyModifier = object.LocalTransparencyModifier,
+                transparency = object.Transparency,
+            })
+            object.CanCollide = false
+            object.CanTouch = false
+            object.CanQuery = false
+            object.Massless = true
+        elseif object:IsA("Decal") or object:IsA("Texture") then
+            table.insert(ghostVisuals, {
+                object = object,
+                kind = "Texture",
+                transparency = object.Transparency,
+            })
+        end
+    end
+
+    local ghostRoot = ghost:FindFirstChild("HumanoidRootPart")
+    local ghostHumanoid = ghost:FindFirstChildOfClass("Humanoid")
+
+    if not ghostRoot or not ghostHumanoid then
+        ghost:Destroy()
+        return nil
+    end
+
+    ghost.PrimaryPart = ghostRoot
+    ghostRoot.Anchored = true
+    ghostHumanoid.AutoRotate = false
+    ghostHumanoid.WalkSpeed = 0
+    ghostHumanoid.JumpPower = 0
+    ghostHumanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+
+    ghost:PivotTo(sourceRoot.CFrame)
+    ghost.Parent = workspace
+
+    return ghost, ghostRoot, ghostHumanoid, ghostVisuals
+end
+
+local function cleanupPermeation(restoreSurface)
+    local camera = workspace.CurrentCamera
+    local currentCharacter, _, currentHumanoid = getChar()
+
+    restoreRealCharacter(restoreSurface)
+
+    for _, track in pairs(state.ghostTracks) do
+        pcall(function()
+            track:Stop(0)
+            track:Destroy()
+        end)
+    end
+    state.ghostTracks = {}
+
+    if state.ghost then
+        state.ghost:Destroy()
+    end
+
+    if camera then
+        camera.CameraSubject = currentHumanoid or state.savedCameraSubject
+        if state.savedCameraType then
+            camera.CameraType = state.savedCameraType
+        end
+    end
+
+    state.ghost = nil
+    state.ghostRoot = nil
+    state.ghostHumanoid = nil
+    state.ghostVisuals = nil
+    state.permeationCharacter = nil
+    state.permeationRoot = nil
+    state.permeationHumanoid = nil
+    state.savedCameraSubject = nil
+    state.savedCameraType = nil
+    state.lastGhostPosition = nil
+    state.permeationDistance = 0
+    state.surfaceUntil = 0
+    state.isSubmerged = false
+    state.wasPermeationMoving = false
+    removeSubmergeForce()
+end
+
+local function startPermeation(character)
+    character = character or lp.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+    if not character or not root or not humanoid or humanoid.Health <= 0 then
+        return false
+    end
+
+    local ghost, ghostRoot, ghostHumanoid, ghostVisuals = createGhost(character, root)
+    if not ghost then
+        return false
+    end
+
+    state.permeationCharacter = character
+    state.permeationRoot = root
+    state.permeationHumanoid = humanoid
+    state.ghost = ghost
+    state.ghostRoot = ghostRoot
+    state.ghostHumanoid = ghostHumanoid
+    state.ghostTracks = {}
+    state.ghostVisuals = ghostVisuals
+    state.lastGhostPosition = ghostRoot.Position
+    state.permeationDistance = 0
+    state.surfaceUntil = 0
+    state.isSubmerged = false
+    state.wasPermeationMoving = false
+
+    local camera = workspace.CurrentCamera
+    if camera then
+        state.savedCameraSubject = camera.CameraSubject
+        state.savedCameraType = camera.CameraType
+        camera.CameraSubject = ghostHumanoid
+    end
+
+    saveAndHideRealCharacter(character, root, humanoid)
+    moveRealCharacter(ghostRoot.CFrame, Config.FEInvisibility)
+    if Config.FEInvisibility then
+        setGhostVisible(true)
+    end
+
+    return true
+end
+
+local function permeationRender(dt)
+    if not state.active or state.currentMode ~= "Permeation" or state.inEntrance or state.blinkInProgress then
+        return
+    end
+
+    local character, realRoot, realHumanoid = getChar()
+    local ghostRoot = state.ghostRoot
+
+    if not character or character ~= state.permeationCharacter or not realRoot or not realHumanoid or not ghostRoot or not ghostRoot.Parent then
+        return
+    end
+
+    if realHumanoid.Health <= 0 then
+        return
+    end
+
+    local direction = getHumanoidMoveDirection(realHumanoid)
+    local currentCFrame = ghostRoot.CFrame
+    local currentPosition = ghostRoot.Position
+
+    if Config.FEInvisibility then
+        if direction.Magnitude > 0.001 then
+            local nextPosition = currentPosition + direction * math.max(0, Config.PermeationSpeed) * dt
+            local surfaceCFrame = getSurfaceCFrame(nextPosition, currentCFrame, realHumanoid, realRoot, character, state.ghost)
+            surfaceCFrame = CFrame.lookAt(surfaceCFrame.Position, surfaceCFrame.Position + direction)
+            ghostRoot.CFrame = surfaceCFrame
+        end
+
+        state.permeationDistance = 0
+        state.surfaceUntil = 0
+        state.lastGhostPosition = ghostRoot.Position
+        state.wasPermeationMoving = direction.Magnitude > 0.001
+        moveRealCharacter(ghostRoot.CFrame, true)
+        setGhostVisible(true)
+        syncGhostAnimations()
+        return
+    end
+
+    if direction.Magnitude <= 0.001 then
+        state.permeationDistance = 0
+        state.surfaceUntil = 0
+        state.lastGhostPosition = currentPosition
+
+        if state.wasPermeationMoving and not state.isSubmerged then
+            realRoot.CFrame = currentCFrame
+            realRoot.AssemblyLinearVelocity = Vector3.zero
+            realRoot.AssemblyAngularVelocity = Vector3.zero
+        else
+            moveRealCharacter(currentCFrame, false)
+        end
+
+        state.wasPermeationMoving = false
+        syncGhostAnimations()
+        return
+    end
+
+    state.wasPermeationMoving = true
+    local nextPosition = currentPosition + direction * math.max(0, Config.PermeationSpeed) * dt
+    local surfaceCFrame = getSurfaceCFrame(nextPosition, currentCFrame, realHumanoid, realRoot, character, state.ghost)
+    surfaceCFrame = CFrame.lookAt(surfaceCFrame.Position, surfaceCFrame.Position + direction)
+    ghostRoot.CFrame = surfaceCFrame
+
+    local traveled = (surfaceCFrame.Position - (state.lastGhostPosition or surfaceCFrame.Position)).Magnitude
+    state.permeationDistance += traveled
+    state.lastGhostPosition = surfaceCFrame.Position
+
+    local now = os.clock()
+    local stepDistance = math.max(0.5, Config.PermeationStep)
+
+    if state.surfaceUntil > 0 then
+        if now >= state.surfaceUntil then
+            state.surfaceUntil = 0
+            moveRealCharacter(surfaceCFrame, true)
+        end
+    else
+        if not state.isSubmerged then
+            moveRealCharacter(surfaceCFrame, true)
+        end
+
+        if state.permeationDistance >= stepDistance then
+            state.permeationDistance -= stepDistance
+            moveRealCharacter(surfaceCFrame, false)
+            state.surfaceUntil = now + math.max(0.02, Config.PermeationSurfaceTime)
+        end
+    end
+
+    syncGhostAnimations()
+end
+
+local function doBlink()
+    if not state.active or state.inEntrance or state.blinkInProgress then
+        return
+    end
+
+    local root = getActiveRoot()
+    if not root then
+        return
+    end
+
+    local mouse = lp:GetMouse()
+    if not mouse or not mouse.Hit then
+        return
+    end
+
+    local camera = workspace.CurrentCamera
+    if not camera then
+        return
+    end
+
+    state.blinkInProgress = true
+
+    local targetPosition = mouse.Hit.Position + Vector3.new(0, 3, 0)
+    local startPosition = root.Position
+    local startRotation = root.CFrame - root.CFrame.Position
+    local rightVector = camera.CFrame.RightVector
+    rightVector = Vector3.new(rightVector.X, 0, rightVector.Z)
+
+    if rightVector.Magnitude > 0.001 then
+        rightVector = rightVector.Unit
+    end
+
+    local originalFov = camera.FieldOfView
+    TweenService:Create(camera, TweenInfo.new(0.1), {
+        FieldOfView = originalFov + Config.BlinkFovPunch,
+    }):Play()
+
+    local savedVelocity = root.AssemblyLinearVelocity
+    local steps = math.max(1, Config.BlinkOscillations)
+    local stepTime = Config.BlinkDuration / steps
+
+    for index = 1, steps do
+        if not state.active then
+            break
+        end
+
+        local alpha = index / steps
+        local basePosition = startPosition:Lerp(targetPosition, alpha)
+        local sign = index % 2 == 0 and 1 or -1
+        local amplitude = Config.BlinkAmplitude * (1 - alpha)
+        local offset = rightVector * amplitude * sign
+
+        if root.Parent then
+            root.CFrame = CFrame.new(basePosition + offset) * startRotation
+            if state.currentMode == "Permeation" then
+                moveRealCharacter(root.CFrame, true)
+            end
+        end
+
+        task.wait(stepTime)
+    end
+
+    if state.active and root.Parent then
+        root.CFrame = CFrame.new(targetPosition) * startRotation
+        if state.currentMode == "Permeation" then
+            state.lastGhostPosition = root.Position
+            state.permeationDistance = 0
+            state.surfaceUntil = 0
+            moveRealCharacter(root.CFrame, false)
+        else
+            root.AssemblyLinearVelocity = savedVelocity
+        end
+    end
+
+    TweenService:Create(camera, TweenInfo.new(0.2), {
+        FieldOfView = originalFov,
+    }):Play()
+
+    state.blinkInProgress = false
+end
+
+local function connectAll()
+    table.insert(state.connections, RunService.RenderStepped:Connect(function(dt)
+        if state.currentMode == "Speed" then
+            tpWalkRender(dt)
+            idleShakeRender()
+            propulsionRender()
+        elseif state.currentMode == "Permeation" then
+            permeationRender(dt)
+        end
+    end))
+
+    table.insert(state.connections, UIS.InputBegan:Connect(function(input, processed)
+        if processed or input.UserInputType ~= Enum.UserInputType.Keyboard then
+            return
+        end
+
+        if input.KeyCode == Enum.KeyCode.Space then
+            state.spaceHeldSince = os.clock()
+
+            if state.active and state.currentMode == "Speed" and not state.inEntrance then
+                if os.clock() - state.lastJumpPress < 0.05 then
+                    return
+                end
+                state.lastJumpPress = os.clock()
+
+                local _, root, humanoid = getChar()
+                if root and humanoid then
+                    local humanoidState = humanoid:GetState()
+                    local inAir = humanoidState == Enum.HumanoidStateType.Freefall
+                        or humanoidState == Enum.HumanoidStateType.Jumping
+                    if inAir then
+                        local velocity = root.AssemblyLinearVelocity
+                        root.AssemblyLinearVelocity = Vector3.new(velocity.X, Config.JumpPower, velocity.Z)
+                    end
+                end
+            end
+        elseif input.KeyCode == Config.BlinkKey then
+            task.spawn(doBlink)
+        end
+    end))
+
+    table.insert(state.connections, UIS.InputEnded:Connect(function(input)
+        if input.KeyCode == Enum.KeyCode.Space then
+            state.spaceHeldSince = nil
+        end
+    end))
+
+    table.insert(state.connections, lp.CharacterAdded:Connect(function(character)
+        task.spawn(function()
+            local root = character:WaitForChild("HumanoidRootPart", 10)
+            local humanoid = character:WaitForChild("Humanoid", 10)
+            if not state.active or not root or not humanoid then
+                return
+            end
+
+            if state.currentMode == "Speed" then
+                applySpeedSettings(character)
+            elseif state.currentMode == "Permeation" then
+                cleanupPermeation(false)
+                startPermeation(character)
+            end
+        end)
+    end))
+end
+
+local function disconnectAll()
+    for _, connection in ipairs(state.connections) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
+    state.connections = {}
+end
+
+local VisualMode = {}
+
+function VisualMode.Start(mode)
+    local requestedMode = mode or state.selectedMode
+    if requestedMode ~= "Speed" and requestedMode ~= "Permeation" then
+        return false
+    end
+
+    if state.active then
+        if requestedMode ~= state.currentMode then
+            VisualMode.SetMode(requestedMode)
+        end
+        return true
+    end
+
+    state.active = true
+    state.currentMode = requestedMode
+    state.selectedMode = requestedMode
+    state.pendingMove = Vector3.zero
+    state.lastShakeOffset = Vector3.zero
+    state.spaceHeldSince = nil
+
+    connectAll()
+
+    if requestedMode == "Speed" then
+        local character = lp.Character
+        applySpeedSettings(character)
+        task.spawn(function()
+            playEntranceEffect()
+        end)
+    else
+        local success = startPermeation()
+        if not success then
+            state.active = false
+            disconnectAll()
+            state.currentMode = state.selectedMode
+            return false
+        end
+    end
+
+    fireStateChange()
+    return true
+end
+
+function VisualMode.Stop()
+    if not state.active then
+        return
+    end
+
+    state.active = false
+    state.inEntrance = false
+    state.blinkInProgress = false
+
+    disconnectAll()
+
+    if state.currentMode == "Speed" then
+        restoreSpeedSettings()
+
+        local _, root = getChar()
+        if root and state.lastShakeOffset.Magnitude > 0 then
+            root.CFrame -= state.lastShakeOffset
+        end
+    elseif state.currentMode == "Permeation" then
+        cleanupPermeation(true)
+    end
+
+    state.pendingMove = Vector3.zero
+    state.lastShakeOffset = Vector3.zero
+    state.spaceHeldSince = nil
+
+    fireStateChange()
+end
+
+function VisualMode.SetMode(mode)
+    if mode ~= "Speed" and mode ~= "Permeation" then
+        return false
+    end
+
+    if state.selectedMode == mode and (not state.active or state.currentMode == mode) then
+        return true
+    end
+
+    local wasActive = state.active
+    if wasActive then
+        VisualMode.Stop()
+    end
+
+    state.selectedMode = mode
+    state.currentMode = mode
+
+    if wasActive then
+        return VisualMode.Start(mode)
+    end
+
+    return true
+end
+
+function VisualMode.GetMode()
+    return state.currentMode
+end
+
+function VisualMode.IsActive()
+    return state.active
+end
+
+function VisualMode.OnStateChange(callback)
+    table.insert(state.callbacks, callback)
+    return function()
+        for index, current in ipairs(state.callbacks) do
+            if current == callback then
+                table.remove(state.callbacks, index)
+                break
+            end
+        end
+    end
+end
+
+function VisualMode.GetConfig()
+    return table.clone(Config)
+end
+
+local numericConfigRanges = {
+    TpWalkSpeed = { 0, 1000 },
+    TpWalkStep = { 0.1, 100 },
+    WalkSpeedForAnim = { 0, 100 },
+    IdleShakeAmp = { 0, 10 },
+    IdleShakeAirVelThreshold = { 0, 100 },
+    BlinkOscillations = { 1, 60 },
+    BlinkAmplitude = { 0, 100 },
+    BlinkDuration = { 0.05, 10 },
+    JumpPower = { 0, 1000 },
+    PropulsionSpeed = { 0, 1000 },
+    PropulsionUp = { 0, 1000 },
+    PropulsionMaxHold = { 0, 30 },
+    EntranceDuration = { 0, 10 },
+    EntranceAmplitude = { 0, 100 },
+    EntranceInterval = { 0.005, 1 },
+    BlinkFovPunch = { 0, 60 },
+    PermeationSpeed = { 0, 250 },
+    PermeationDepth = { 1, 500 },
+    PermeationStep = { 0.5, 500 },
+    PermeationSurfaceTime = { 0.02, 3 },
+    PermeationRayLength = { 10, 1000 },
+    GhostTransparency = { 0, 1 },
+}
+
+local function setFEInvisibility(enabled)
+    Config.FEInvisibility = enabled == true
+
+    if state.active and state.currentMode == "Permeation" and state.ghostRoot and state.ghostRoot.Parent then
+        state.permeationDistance = 0
+        state.surfaceUntil = 0
+        moveRealCharacter(state.ghostRoot.CFrame, Config.FEInvisibility)
+        setGhostVisible(Config.FEInvisibility or not state.isSubmerged)
+    end
+
+    return true
+end
+
+function VisualMode.SetConfig(key, value)
+    if key == "FEInvisibility" then
+        if type(value) ~= "boolean" then
+            return false
+        end
+        return setFEInvisibility(value)
+    end
+
+    local range = numericConfigRanges[key]
+    if range then
+        if type(value) ~= "number" or value ~= value then
+            return false
+        end
+        Config[key] = math.clamp(value, range[1], range[2])
+
+        if key == "GhostTransparency" and state.ghost then
+            setGhostVisible(state.isSubmerged == false or Config.FEInvisibility)
+        end
+
+        if key == "PermeationSpeed" and state.permeationHumanoid and state.permeationHumanoid.Parent then
+            state.permeationHumanoid.WalkSpeed = Config.PermeationSpeed
+        end
+
+        return true
+    end
+
+    if key == "BlinkKey" and typeof(value) == "EnumItem" and value.EnumType == Enum.KeyCode then
+        Config[key] = value
+        return true
+    end
+
+    return false
+end
+
+function VisualMode.SetPermeationConfig(options)
+    if type(options) ~= "table" then
+        return false
+    end
+
+    local allValid = true
+    for key, value in pairs(options) do
+        if not VisualMode.SetConfig(key, value) then
+            allValid = false
+        end
+    end
+    return allValid
+end
+
+function VisualMode.SetFEInvisibility(enabled)
+    if type(enabled) ~= "boolean" then
+        return false
+    end
+    return setFEInvisibility(enabled)
+end
+
+function VisualMode.IsFEInvisibilityEnabled()
+    return Config.FEInvisibility
+end
+
+function VisualMode.GetStatus()
+    return {
+        Active = state.active,
+        Mode = state.currentMode,
+        SelectedMode = state.selectedMode,
+        IsSubmerged = state.isSubmerged,
+        FEInvisibility = Config.FEInvisibility,
+        GhostTransparency = Config.GhostTransparency,
+        PermeationDistance = state.permeationDistance,
+    }
+end
+
+function VisualMode.SetActive(enabled, mode)
+    if enabled then
+        return VisualMode.Start(mode)
+    end
+    VisualMode.Stop()
+    return true
+end
+
+return VisualMode
